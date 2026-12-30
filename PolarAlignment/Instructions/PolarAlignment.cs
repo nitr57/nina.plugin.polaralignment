@@ -198,7 +198,7 @@ namespace NINA.Plugins.PolarAlignment.Instructions {
             };
 
             if (clone.Binning == null) {
-                Binning = new BinningMode(profileService.ActiveProfile.PlateSolveSettings.Binning, profileService.ActiveProfile.PlateSolveSettings.Binning);
+                clone.Binning = new BinningMode(profileService.ActiveProfile.PlateSolveSettings.Binning, profileService.ActiveProfile.PlateSolveSettings.Binning);
             }
 
             return clone;
@@ -336,7 +336,7 @@ namespace NINA.Plugins.PolarAlignment.Instructions {
                     traveledFarEnough = false;
 
                     progress.Report(new ApplicationStatus() { Status = $"Move mount along RA axis! {Math.Round(distance, 2)}°/{Math.Round(totalDistance, 2)}°" });
-                    await Task.Delay(TimeSpan.FromSeconds(1));
+                    await Task.Delay(TimeSpan.FromSeconds(1), token);
                 } else {
                     traveledFarEnough = true;
                 }
@@ -353,6 +353,9 @@ namespace NINA.Plugins.PolarAlignment.Instructions {
                     progress.Report(new ApplicationStatus() { Status = $"Waiting for dome to synchronize" });
                     await domeMediator.WaitForDomeSynchronization(token);
                 }
+                solve = await Solve(TPAPAVM, 5.0, progress, token);
+            } else if (profileService.ActiveProfile.TelescopeSettings.SettleTime > 0) {
+                await CoreUtil.Wait(TimeSpan.FromSeconds(profileService.ActiveProfile.TelescopeSettings.SettleTime), token, progress, "Settling");
                 solve = await Solve(TPAPAVM, 5.0, progress, token);
             }
 
@@ -514,6 +517,7 @@ namespace NINA.Plugins.PolarAlignment.Instructions {
                             await telescopeMediator.SlewToCoordinatesAsync(Coordinates.Coordinates, localCTS.Token);
                         } else {
                             Logger.Info($"Starting from current position {telescopeMediator.GetCurrentPosition()}");
+                            SetTrackingSidereal(true);
                         }
 
                     } else {
@@ -637,7 +641,7 @@ namespace NINA.Plugins.PolarAlignment.Instructions {
                         }
                     }
 
-                    TPAPAVM.ArcsecPerPix = AstroUtil.ArcsecPerPixel(profileService.ActiveProfile.CameraSettings.PixelSize * Binning?.X ?? 1, profileService.ActiveProfile.TelescopeSettings.FocalLength);
+                    TPAPAVM.ArcsecPerPix = AstroUtil.ArcsecPerPixel(profileService.ActiveProfile.CameraSettings.PixelSize * (Binning?.X ?? 1), profileService.ActiveProfile.TelescopeSettings.FocalLength);
                     var width = TPAPAVM.Image.Image.PixelWidth;
                     var height = TPAPAVM.Image.Image.PixelHeight;
                     TPAPAVM.Center = new Point(width / 2, height / 2);
@@ -949,6 +953,7 @@ namespace NINA.Plugins.PolarAlignment.Instructions {
                 token.ThrowIfCancellationRequested();
 
                 if (image != null) {
+                    var captureCompletedUtc = DateTime.UtcNow;
                     context.Image = image;
 
                     var imageSolver = plateSolverFactory.GetImageSolver(solver, blindSolver);
@@ -974,7 +979,10 @@ namespace NINA.Plugins.PolarAlignment.Instructions {
                     } catch (Exception ex) when (token.IsCancellationRequested) {
                         throw new OperationCanceledException("Plate solve was cancelled.", ex, token);
                     }
-                    if (!result.Success) {
+                    if (result.Success && result.Coordinates != null) {
+                        var observationTime = ResolveExposureMidpoint(image, captureCompletedUtc, ExposureTime);
+                        result.Coordinates = FreezeCoordinatesTimestamp(result.Coordinates, observationTime);
+                    } else if (!result.Success) {
                         usedSearchRadius += searchRadiusIncrementOnFailure;
                         await CoreUtil.Wait(TimeSpan.FromSeconds(1), token, progress, "Plate solve failed. Retrying...");
                     }
@@ -985,8 +993,67 @@ namespace NINA.Plugins.PolarAlignment.Instructions {
             return result;
         }
 
+        private static DateTime ResolveExposureMidpoint(IRenderedImage image, DateTime captureCompletedUtc, double fallbackExposureSeconds) {
+            var imageMeta = image?.RawImageData?.MetaData?.Image;
+            if (imageMeta != null) {
+                if (imageMeta.ExposureMidPoint > DateTime.MinValue) {
+                    return imageMeta.ExposureMidPoint;
+                }
+                if (imageMeta.ExposureStart > DateTime.MinValue) {
+                    var exposureDuration = imageMeta.ExposureTime > 0 ? imageMeta.ExposureTime : Math.Max(0, fallbackExposureSeconds);
+                    return imageMeta.ExposureStart.AddSeconds(exposureDuration / 2.0);
+                }
+            }
+
+            return captureCompletedUtc.AddSeconds(-Math.Max(0, fallbackExposureSeconds) / 2.0);
+        }
+
+        private static Coordinates FreezeCoordinatesTimestamp(Coordinates coordinates, DateTime observationTime) {
+            return new Coordinates(Angle.ByDegree(coordinates.RADegrees),
+                                   Angle.ByDegree(coordinates.Dec),
+                                   coordinates.Epoch,
+                                   new FixedObservationDateTime(observationTime));
+        }
+
+        private sealed class FixedObservationDateTime : ICustomDateTime {
+            private readonly DateTime observationTime;
+
+            public FixedObservationDateTime(DateTime observationTime) {
+                this.observationTime = observationTime;
+            }
+
+            public DateTime Now => observationTime;
+
+            public DateTime UtcNow => observationTime.Kind == DateTimeKind.Utc
+                ? observationTime
+                : observationTime.ToUniversalTime();
+        }
+
         private double Distance(double raDegrees1, double raDegrees2) {
             return 180 - Math.Abs(Math.Abs(raDegrees1 - raDegrees2) - 180);
+        }
+
+        private static double ResolveSupportedMoveRate(IList<(double, double)> rates, double requestedRate) {
+            if (rates == null || rates.Count == 0) {
+                return requestedRate;
+            }
+
+            if (rates.Any(x => x.Item1 <= requestedRate && requestedRate <= x.Item2)) {
+                return requestedRate;
+            }
+
+            var lowerRates = rates.Where(x => x.Item2 > 0 && x.Item2 < requestedRate).OrderBy(x => x.Item2).ToList();
+            if (lowerRates.Count > 0) {
+                return lowerRates[lowerRates.Count - 1].Item2;
+            }
+
+            var higherRates = rates.Where(x => x.Item1 > requestedRate).OrderBy(x => x.Item1).ToList();
+            if (higherRates.Count > 0) {
+                return higherRates[0].Item1;
+            }
+
+            var positiveMaxRates = rates.Where(x => x.Item2 > 0).OrderBy(x => x.Item2).ToList();
+            return positiveMaxRates.Count > 0 ? positiveMaxRates[0].Item2 : requestedRate;
         }
 
         private async Task MoveToNextPoint(double moveDistance, double rate, IProgress<ApplicationStatus> progress, CancellationToken token) {
@@ -994,15 +1061,12 @@ namespace NINA.Plugins.PolarAlignment.Instructions {
                 var startPosition = telescopeMediator.GetCurrentPosition();
                 var currentPosition = telescopeMediator.GetCurrentPosition();
                 var rates = telescopeMediator.GetInfo().PrimaryAxisRates;
-
-                var foundRate = rates
-                    .OrderBy(x => x.Item2).LastOrDefault(x => x.Item1 <= rate && rate <= x.Item2 || x.Item2 < rate);
-
-                var adjustedRate = rate;
-                if (foundRate.Item2 < rate) {
-                    Logger.Warning($"Provided MoveRate of {rate} is not supported. Using {foundRate.Item2} instead");
-                    //The closest rate is below the specified move rate as no move rate is found for the value
-                    adjustedRate = foundRate.Item2;
+                var adjustedRate = ResolveSupportedMoveRate(rates, rate);
+                if (adjustedRate <= 0) {
+                    throw new SequenceEntityFailedException($"No valid primary axis move rate is available for requested rate {rate}.");
+                }
+                if (adjustedRate != rate) {
+                    Logger.Warning($"Provided MoveRate of {rate} is not supported. Using {adjustedRate} instead");
                 }
 
                 Logger.Info($"Moving axis by {adjustedRate} into direction {(EastDirection ? "East" : "West")} until distance {moveDistance}° is traveled");

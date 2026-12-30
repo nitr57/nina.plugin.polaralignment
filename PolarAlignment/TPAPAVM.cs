@@ -162,7 +162,7 @@ namespace NINA.Plugins.PolarAlignment {
         }
 
         private async Task UpdateReferenceStarOverlay(CancellationToken token) {
-            var refractionParams = RefractionParameters.GetRefractionParameters(weatherDataMediator.GetInfo());
+            var refractionParams = RefractionParameters.GetRefractionParameters(weatherDataMediator?.GetInfo());
             var useContinuousErrorEstimator = UseContinuousErrorEstimator;
             var overlay = await Task.Run(() => useContinuousErrorEstimator
                 ? BuildErrorDetailComputation(PolarErrorDetermination,
@@ -176,7 +176,8 @@ namespace NINA.Plugins.PolarAlignment {
                                                     ArcsecPerPix,
                                                     refractionParams),
                                          token);
-            ApplyErrorDetailComputation(overlay);
+            ErrorDetail = overlay.Current;
+            ErrorDetail2 = overlay.Initial;
         }
 
 
@@ -301,6 +302,11 @@ namespace NINA.Plugins.PolarAlignment {
                 return;
             }
 
+            if (useContinuousErrorEstimator && PolarErrorDetermination.CurrentCorrectionFieldNearZenith) {
+                progress?.Report(new ApplicationStatus() { Status = "Skipping automated adjustment because the current correction field is too close to zenith." });
+                return;
+            }
+
             var plan = automatedAdjustmentController.CreatePlan();
             if (!plan.HasMovement) {
                 progress?.Report(new ApplicationStatus() { Status = plan.Reason });
@@ -373,9 +379,15 @@ namespace NINA.Plugins.PolarAlignment {
             var pointShift = center - originPixel;
             originPixel = originPixel + pointShift * 2;
 
+            refractionParams = refractionParams ?? RefractionParameters.GetRefractionParameters();
             var destinationAltAz = determination.GetDestinationCoordinates(-determination.InitialMountAxisAzimuthError.Degree,
                                                                            -determination.InitialMountAxisAltitudeError.Degree,
-                                                                           refractionParams).Transform(Epoch.J2000);
+                                                                           refractionParams)
+                .Transform(Epoch.J2000,
+                           refractionParams.PressureHPa,
+                           refractionParams.Temperature,
+                           refractionParams.RelativeHumidity,
+                           refractionParams.Wavelength);
             var destinationPixel = destinationAltAz.XYProjection(currentCenter.Coordinates,
                                                                  center,
                                                                  arcsecPerPix,
@@ -385,7 +397,12 @@ namespace NINA.Plugins.PolarAlignment {
 
             var originalAzimuthAltAz = determination.GetDestinationCoordinates(-determination.InitialMountAxisAzimuthError.Degree,
                                                                                0,
-                                                                               refractionParams).Transform(Epoch.J2000);
+                                                                               refractionParams)
+                .Transform(Epoch.J2000,
+                           refractionParams.PressureHPa,
+                           refractionParams.Temperature,
+                           refractionParams.RelativeHumidity,
+                           refractionParams.Wavelength);
             var originalAzimuthPixel = originalAzimuthAltAz.XYProjection(currentCenter.Coordinates,
                                                                          center,
                                                                          arcsecPerPix,
@@ -403,7 +420,12 @@ namespace NINA.Plugins.PolarAlignment {
 
             var originalAltitudeAltAz = determination.GetDestinationCoordinates(0,
                                                                                 -determination.InitialMountAxisAltitudeError.Degree,
-                                                                                refractionParams).Transform(Epoch.J2000);
+                                                                                refractionParams)
+                .Transform(Epoch.J2000,
+                           refractionParams.PressureHPa,
+                           refractionParams.Temperature,
+                           refractionParams.RelativeHumidity,
+                           refractionParams.Wavelength);
             var originalAltitudePixel = originalAltitudeAltAz.XYProjection(currentCenter.Coordinates,
                                                                            center,
                                                                            arcsecPerPix,
@@ -466,11 +488,16 @@ namespace NINA.Plugins.PolarAlignment {
             var pointShift = center - originPixel;
             originPixel = originPixel + pointShift * 2;
 
+            refractionParams = refractionParams ?? RefractionParameters.GetRefractionParameters();
             Point ProjectDestination(double azimuthAngleDegrees, double altitudeAngleDegrees) {
                 var coordinates = determination.GetDestinationCoordinates(azimuthAngleDegrees,
                                                                           altitudeAngleDegrees,
                                                                           refractionParams)
-                    .Transform(Epoch.J2000);
+                    .Transform(Epoch.J2000,
+                               refractionParams.PressureHPa,
+                               refractionParams.Temperature,
+                               refractionParams.RelativeHumidity,
+                               refractionParams.Wavelength);
 
                 return coordinates.XYProjection(currentCenter.Coordinates,
                                                 center,
@@ -791,6 +818,9 @@ namespace NINA.Plugins.PolarAlignment {
 
     public class PolarErrorDetermination : BaseINPC {
         private const double EastWestWarningThresholdDegrees = 5.0;
+        private const double ZenithWarningAltitudeThresholdDegrees = 85.0;
+        private const double MinimumMeasurementChordLength = 1e-6;
+        private const double MinimumMeasurementCollinearitySin = 1e-6;
 
         public PolarErrorDetermination(PlateSolveResult referenceFrame, Position position1, Position position2, Position position3, Angle latitude, Angle longitude, double elevation, RefractionParameters refractionParameters, bool correctForRefraction, double declinationSpreadArcsec = 0) {
             Latitude = latitude;
@@ -803,6 +833,20 @@ namespace NINA.Plugins.PolarAlignment {
             ThirdPosition = position3;
 
             DeclinationSpreadArcsec = declinationSpreadArcsec;
+
+            var v12 = SecondPosition.Vector - FirstPosition.Vector;
+            var v23 = ThirdPosition.Vector - SecondPosition.Vector;
+            var v13 = ThirdPosition.Vector - FirstPosition.Vector;
+            var v12Length = v12.Length;
+            var v23Length = v23.Length;
+            var v13Length = v13.Length;
+            var crossLength = Vector3.CrossProduct(v12, v23).Length;
+            if (v12Length < MinimumMeasurementChordLength
+                || v23Length < MinimumMeasurementChordLength
+                || v13Length < MinimumMeasurementChordLength
+                || crossLength / (v12Length * v23Length) < MinimumMeasurementCollinearitySin) {
+                throw new InvalidOperationException("The three measurement points are collinear or too close together to determine the mount polar axis.");
+            }
 
             var planeVector = Vector3.DeterminePlaneVector(FirstPosition.Vector, SecondPosition.Vector, ThirdPosition.Vector);
 
@@ -897,6 +941,7 @@ namespace NINA.Plugins.PolarAlignment {
             private set {
                 currentCorrectionFieldAltitudeDegrees = value;
                 RaisePropertyChanged();
+                RaisePropertyChanged(nameof(CurrentCorrectionFieldNearZenith));
             }
         }
 
@@ -910,6 +955,10 @@ namespace NINA.Plugins.PolarAlignment {
 
         public bool CurrentCorrectionFieldNearEastWest {
             get => CurrentReferenceFrame?.Coordinates != null && CurrentCorrectionFieldDistanceToEastWestDegrees <= EastWestWarningThresholdDegrees;
+        }
+
+        public bool CurrentCorrectionFieldNearZenith {
+            get => CurrentReferenceFrame?.Coordinates != null && CurrentCorrectionFieldAltitudeDegrees >= ZenithWarningAltitudeThresholdDegrees;
         }
 
         public string CurrentMountAxisAltitudeErrorDirection {
@@ -1029,14 +1078,15 @@ namespace NINA.Plugins.PolarAlignment {
 
         public TopocentricCoordinates GetDestinationCoordinates(double azAngle, double altAngle, RefractionParameters refractionParameters) {
             // Keep both transforms on the same clock as the frame onto which the destination is projected.
+            refractionParameters = refractionParameters ?? RefractionParameters.GetRefractionParameters();
             var observationTime = CurrentReferenceFrame.Coordinates.DateTime;
             var referenceTopocentric = InitialReferenceFrame.Coordinates.Transform(Latitude,
                                                                                    Longitude,
                                                                                    Elevation,
-                                                                                   0,
-                                                                                   0,
-                                                                                   0,
-                                                                                   0,
+                                                                                   refractionParameters.PressureHPa,
+                                                                                   refractionParameters.Temperature,
+                                                                                   refractionParameters.RelativeHumidity,
+                                                                                   refractionParameters.Wavelength,
                                                                                    observationTime.Now);
             var referenceVector = Vector3.CoordinatesToUnitVector(referenceTopocentric);
 

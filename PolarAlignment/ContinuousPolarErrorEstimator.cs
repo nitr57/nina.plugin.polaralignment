@@ -42,9 +42,15 @@ namespace NINA.Plugins.PolarAlignment {
         // If the normal matrix becomes too ill-conditioned, the estimate is considered unstable.
         private const double MaximumConditionNumber = 1e6;
 
+        // Reject unconverged solves whose final angular residual exceeds 10 arcseconds.
+        private const double MaximumResidualArcSeconds = 10.0;
+
         // Stop when the update is already much smaller than any practically meaningful correction.
         // 1/360000 degree ~= 0.01 arcseconds.
         private const double ConvergenceThresholdDegrees = 1.0 / 360000.0;
+
+        // Earth's sidereal rotation rate (360 deg / 86164.09053083288 s).
+        private const double SiderealDegreesPerSecond = 360.0d / 86164.09053083288d;
 
         internal sealed class EstimationResult {
             public EstimationResult(bool success,
@@ -199,7 +205,10 @@ namespace NINA.Plugins.PolarAlignment {
                 return new EstimationResult(false, state[0], state[1], conditionNumber, residualArcSeconds);
             }
 
-            return new EstimationResult(conditionNumber <= MaximumConditionNumber,
+            var success = conditionNumber <= MaximumConditionNumber
+                && double.IsFinite(residualArcSeconds)
+                && residualArcSeconds <= MaximumResidualArcSeconds;
+            return new EstimationResult(success,
                                         state[0],
                                         state[1],
                                         conditionNumber,
@@ -230,15 +239,29 @@ namespace NINA.Plugins.PolarAlignment {
                                                                                    Angle longitude,
                                                                                    double elevation,
                                                                                    RefractionParameters refractionParameters,
-                                                                                   DateTime observationTime) {
+                                                                                   DateTime observationTime,
+                                                                                   Vector3 initialMountAxisVector = null) {
+            var referenceTimeUtc = coordinate.DateTime.UtcNow;
+            var observationTimeUtc = observationTime.Kind == DateTimeKind.Utc
+                ? observationTime
+                : observationTime.ToUniversalTime();
             var referenceTopocentric = TransformToTopocentric(coordinate,
                                                               latitude,
                                                               longitude,
                                                               elevation,
                                                               refractionParameters,
-                                                              observationTime);
+                                                              referenceTimeUtc);
 
             var referenceVector = Vector3.CoordinatesToUnitVector(referenceTopocentric);
+            var elapsedSeconds = (observationTimeUtc - referenceTimeUtc).TotalSeconds;
+            if (Math.Abs(elapsedSeconds) > 0d) {
+                var mountAxis = initialMountAxisVector ?? BuildMountAxisVector(latitude, initialAzimuthErrorDegrees, initialAltitudeErrorDegrees);
+                var siderealSign = latitude.Degree > 0 ? -1.0d : 1.0d;
+                referenceVector = Vector3.RotateByRodrigues(referenceVector,
+                                                            mountAxis,
+                                                            Angle.ByDegree(siderealSign * SiderealDegreesPerSecond * elapsedSeconds));
+            }
+
             var azimuthRotation = Angle.ByDegree(initialAzimuthErrorDegrees - residualAzimuthErrorDegrees);
             var altitudeRotation = Angle.ByDegree(initialAltitudeErrorDegrees - residualAltitudeErrorDegrees);
 
@@ -247,10 +270,24 @@ namespace NINA.Plugins.PolarAlignment {
 
             // Then rotate around the horizontal axis associated with the new azimuth. This models altitude
             // adjustment after the azimuth change has already been applied.
-            var altitudeAxis = Vector3.RotateByRodrigues(new Vector3(0, 1, 0), new Vector3(0, 0, 1), azimuthRotation);
+            var altitudeAxis = Vector3.RotateByRodrigues(new Vector3(0, 1, 0), new Vector3(0, 0, 1), Angle.ByDegree(-residualAzimuthErrorDegrees));
             var correctedVector = Vector3.RotateByRodrigues(azimuthAdjusted, altitudeAxis, altitudeRotation);
 
             return correctedVector.ToTopocentric(latitude, longitude, elevation, new FixedDateTime(observationTime));
+        }
+
+        private static Vector3 BuildMountAxisVector(Angle latitude, double azimuthErrorDegrees, double altitudeErrorDegrees) {
+            var poleAltitude = Math.Abs(latitude.Degree);
+            var axisAzimuth = latitude.Degree > 0
+                ? azimuthErrorDegrees
+                : 180.0d + azimuthErrorDegrees;
+            var axisAltitude = latitude.Degree > 0
+                ? poleAltitude + altitudeErrorDegrees
+                : poleAltitude - altitudeErrorDegrees;
+            return Vector3.CoordinatesToUnitVector(new TopocentricCoordinates(Angle.ByDegree(axisAzimuth),
+                                                                              Angle.ByDegree(axisAltitude),
+                                                                              latitude,
+                                                                              Angle.Zero));
         }
 
         /// <summary>
@@ -547,7 +584,8 @@ namespace NINA.Plugins.PolarAlignment {
                                                                            determination.Longitude,
                                                                            determination.Elevation,
                                                                            refractionParameters,
-                                                                           observationTime);
+                                                                           observationTime,
+                                                                           determination.InitialMountAxisErrorPosition.Vector);
 
             var meanAltitude = 0.5d * (predictedTopocentric.Altitude.Radians + observedTopocentric.Altitude.Radians);
             residualAzimuthDegrees = NormalizeDegrees(predictedTopocentric.Azimuth.Degree - observedTopocentric.Azimuth.Degree) * Math.Cos(meanAltitude);

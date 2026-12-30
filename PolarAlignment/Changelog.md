@@ -1,5 +1,20 @@
 # Changelog
 
+## Version 2.2.9.0
+
+- Converted weather relative humidity from percent (0–100%) to the 0–1 fraction expected by atmospheric refraction calculations, with fallback for invalid readings.
+- Rejected duplicate or collinear three-point measurements with a clear error instead of reporting a bogus zero-vector polar axis solution.
+- Fixed a crash (`OverflowException`) during automated RA slews when a mount reports an empty rate list or a minimum supported rate higher than the configured Move Rate, and respected telescope settle time and cancellation in unconnected manual mode.
+- Fixed missing binning fallback when cloning sequence items and fixed an image-scale calculation bug when binning was unset.
+- Enabled sidereal tracking before the first exposure when "Start from current position" is active in automatic mode, preventing an untracked first measurement.
+- UPAS automated adjustments: Prevented small measurement jitter near alignment from resetting the learned response model into a large re-probe, and scaled solver damping so fine-geared axes respond reliably.
+- Legacy error calculation and correction overlay now apply atmospheric refraction parameters consistently when projecting target destinations, reducing low-altitude bias.
+- Continuous error estimator: Reject unconverged estimates with large residuals (> 10") as unstable and pause automated adjustments when the field is near zenith (>= 85° altitude).
+- Continuous error estimator: Modeled sidereal tracking around the misaligned mount axis so elapsed time during adjustments no longer introduces drift into the reported polar error.
+- Selecting a reference star on the live image now updates only the overlay and no longer alters the reported polar error or feeds duplicate observations into automated adjustments.
+- Plate-solved measurements now freeze their timestamp to the image exposure midpoint instead of the live clock at solve completion, preventing slow or variable plate solves from skewing initial and live alignment errors.
+- Continuous error estimator: Fixed an altitude-axis rotation bug that left a residual azimuth and altitude error after correcting large initial two-axis misalignments.
+
 ## Version 2.2.8.0
 
 - UPAS: Fixed automatic alignment getting stuck on large azimuth errors while repeatedly adjusting altitude, including when altitude was already close to alignment.

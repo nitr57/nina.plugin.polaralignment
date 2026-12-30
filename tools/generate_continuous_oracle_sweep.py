@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import scipy
+from scipy.spatial.transform import Rotation
 from astropy import units as u
 from astropy.coordinates import AltAz
 from astropy.coordinates import EarthLocation
@@ -24,6 +25,7 @@ TEMPERATURE_C = 7.0
 RELATIVE_HUMIDITY = 0.8
 WAVELENGTH_MICRON = 0.574
 MEASUREMENT_ROTATION_DEGREES = 30.0
+SIDEREAL_DEGREES_PER_SECOND = 360.0 / 86164.09053083288
 
 
 def normalize_degrees(value):
@@ -97,15 +99,45 @@ def plugin_vector_from_icrs(icrs_coordinate, observation_time, location):
     return plugin_vector_from_altaz(altaz.az.deg, altaz.alt.deg), altaz.az.deg, altaz.alt.deg
 
 
-def mount_axis_vector(latitude_degrees, initial_azimuth_error_degrees, initial_altitude_error_degrees):
+def mount_pose_rotation(azimuth_error_degrees, altitude_error_degrees):
+    # Standard equatorial mount mechanical stack in the plugin's right-handed NWU frame:
+    # pier-fixed vertical azimuth base (z), with the altitude trunnion hinge (y') riding on top.
+    # Intrinsic Z-Y Euler rotation R_z(-e_az) * R_y(-e_alt) maps the ideal pole to the mount axis.
+    return Rotation.from_euler("ZY", [-azimuth_error_degrees, -altitude_error_degrees], degrees=True)
+
+
+def mount_axis_vector(latitude_degrees, azimuth_error_degrees, altitude_error_degrees):
     if latitude_degrees >= 0:
-        axis_azimuth_degrees = initial_azimuth_error_degrees
-        axis_altitude_degrees = abs(latitude_degrees) + initial_altitude_error_degrees
+        axis_azimuth_degrees = azimuth_error_degrees
+        axis_altitude_degrees = abs(latitude_degrees) + altitude_error_degrees
     else:
-        axis_azimuth_degrees = normalize_degrees(180.0 + initial_azimuth_error_degrees)
-        axis_altitude_degrees = abs(latitude_degrees) - initial_altitude_error_degrees
+        axis_azimuth_degrees = normalize_degrees(180.0 + azimuth_error_degrees)
+        axis_altitude_degrees = abs(latitude_degrees) - altitude_error_degrees
 
     return plugin_vector_from_altaz(axis_azimuth_degrees, axis_altitude_degrees)
+
+
+def apply_physical_mount_adjustment(vector,
+                                    latitude_degrees,
+                                    initial_azimuth_error_degrees,
+                                    initial_altitude_error_degrees,
+                                    residual_azimuth_error_degrees,
+                                    residual_altitude_error_degrees):
+    # Independent rigid-body transition: express the OTA vector in mount-body coordinates at the
+    # initial bolt pose Q(e_init), then transform back to topocentric sky at the new bolt pose Q(e_res).
+    initial_pose = mount_pose_rotation(initial_azimuth_error_degrees, initial_altitude_error_degrees)
+    residual_pose = mount_pose_rotation(residual_azimuth_error_degrees, residual_altitude_error_degrees)
+
+    pole_vector = mount_axis_vector(latitude_degrees, 0.0, 0.0)
+    expected_initial_axis = mount_axis_vector(latitude_degrees, initial_azimuth_error_degrees, initial_altitude_error_degrees)
+    expected_residual_axis = mount_axis_vector(latitude_degrees, residual_azimuth_error_degrees, residual_altitude_error_degrees)
+    if np.linalg.norm(initial_pose.apply(pole_vector) - expected_initial_axis) > 1e-12:
+        raise AssertionError("Initial mount pose rotation does not match initial polar axis vector.")
+    if np.linalg.norm(residual_pose.apply(pole_vector) - expected_residual_axis) > 1e-12:
+        raise AssertionError("Residual mount pose rotation does not match residual polar axis vector.")
+
+    mount_body_vector = initial_pose.inv().apply(vector)
+    return residual_pose.apply(mount_body_vector)
 
 
 def coordinate_fixture(icrs_coordinate):
@@ -147,14 +179,22 @@ def generate_site_scenarios(site_name,
             second_coordinate = icrs_from_plugin_vector(second_vector, reference_time, location)
             third_coordinate = icrs_from_plugin_vector(third_vector, reference_time, location)
 
-            reference_vector_now, _, _ = plugin_vector_from_icrs(third_coordinate, observation_time, location)
+            # Real tracking mount: between reference_time and observation_time, the RA drive rotates the
+            # physical OTA around the mount's misaligned polar axis at sidereal rate. Because the RA drive
+            # sits on top of the Alt/Az base, the final sky vector Q(e_res) * R_RA(dt) * Q(e_init)^(-1) * v0
+            # is identical to tracking around axis_vector and applying Q(e_res) * Q(e_init)^(-1).
+            elapsed_seconds = float((observation_time - reference_time).to_value("sec"))
+            sidereal_sign = -1.0 if latitude_degrees >= 0 else 1.0
+            tracked_vector = rodrigues(third_vector, axis_vector, sidereal_sign * SIDEREAL_DEGREES_PER_SECOND * elapsed_seconds)
+            if abs(float(np.dot(tracked_vector, axis_vector) - np.dot(third_vector, axis_vector))) > 1e-12:
+                raise AssertionError("Sidereal tracking did not stay on a circle around the mount polar axis.")
 
-            delta_azimuth_degrees = initial_azimuth_error_degrees - residual_azimuth_error_degrees
-            delta_altitude_degrees = initial_altitude_error_degrees - residual_altitude_error_degrees
-
-            azimuth_adjusted_vector = rodrigues(reference_vector_now, np.array([0.0, 0.0, 1.0]), delta_azimuth_degrees)
-            altitude_axis = rodrigues(np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0]), delta_azimuth_degrees)
-            corrected_vector = rodrigues(azimuth_adjusted_vector, altitude_axis, delta_altitude_degrees)
+            corrected_vector = apply_physical_mount_adjustment(tracked_vector,
+                                                               latitude_degrees,
+                                                               initial_azimuth_error_degrees,
+                                                               initial_altitude_error_degrees,
+                                                               residual_azimuth_error_degrees,
+                                                               residual_altitude_error_degrees)
 
             current_coordinate = icrs_from_plugin_vector(corrected_vector, observation_time, location)
             current_azimuth_degrees, current_altitude_degrees = altaz_from_plugin_vector(corrected_vector)
